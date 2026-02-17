@@ -38,6 +38,7 @@
 use std::{
     collections::BTreeMap,
     future::Future,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -53,7 +54,7 @@ use tracing::{Instrument, error, field::Empty, info_span, trace, warn};
 
 use crate::{
     Endpoint,
-    endpoint::{Accepting, Connection, RemoteEndpointIdError, quic},
+    endpoint::{Accepting, Connection, IncomingAddr, RemoteEndpointIdError, VarInt, quic},
 };
 
 /// The built router.
@@ -99,6 +100,7 @@ pub struct Router {
 pub struct RouterBuilder {
     endpoint: Endpoint,
     protocols: ProtocolMap,
+    connection_filter: Option<Arc<dyn ConnectionFilter>>,
 }
 
 #[allow(missing_docs)]
@@ -149,6 +151,95 @@ impl From<std::io::Error> for AcceptError {
 impl From<quic::ClosedStream> for AcceptError {
     fn from(err: quic::ClosedStream) -> Self {
         Self::from_err(err)
+    }
+}
+
+/// Outcome when filtering incoming connections by their remote address.
+///
+/// We can either accept the connection, use retry to make sure the socket
+/// addr is not spoofed, reject it, or ignore the connection entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptAddrOutcome {
+    /// Accept the connection. Later filters will still run.
+    Accept,
+    /// Tell the remote to retry. If the socket address was spoofed, this will
+    /// send the retry token to the spoofed address, so we will never hear from
+    /// the attacker again. If the socket address was correct, we will get
+    /// a connection attempt for which the socket address is validated.
+    Retry,
+    /// Actively refuse the connection. The remote will receive a
+    /// CONNECTION_REFUSED error immediately.
+    Reject,
+    /// Ignore the connection entirely. The remote gets no response and will
+    /// eventually time out. No further filters will run.
+    Ignore,
+}
+
+/// Outcome of filtering a connection by endpoint ID.
+///
+/// Unlike [`AcceptAddrOutcome`], this does not have a `Retry` variant since
+/// address validation is not applicable at this stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptOutcome {
+    /// Accept the connection. Later filters will still run.
+    Accept,
+    /// Actively refuse the connection. The remote will receive an error.
+    Reject,
+    /// Ignore the connection entirely. The remote gets no response.
+    Ignore,
+}
+
+/// Outcome of filtering a connection by ALPN.
+///
+/// At this stage, the connection is fully established, so the filter can
+/// provide a close error code and reason that will be sent to the remote peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcceptAlpnOutcome {
+    /// Accept the connection.
+    Accept,
+    /// Close the connection with the given error code and reason.
+    Close {
+        /// The error code to send to the remote peer.
+        error_code: VarInt,
+        /// The reason to send to the remote peer.
+        reason: Vec<u8>,
+    },
+}
+
+impl AcceptAlpnOutcome {
+    /// Create a `Close` outcome with the given error code and reason.
+    pub fn close(error_code: impl Into<VarInt>, reason: impl Into<Vec<u8>>) -> Self {
+        Self::Close {
+            error_code: error_code.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// A filter that allows rejecting incoming connections early, based on socket
+/// address, endpoint ID, or ALPN.
+pub trait ConnectionFilter: std::fmt::Debug + Send + Sync + 'static {
+    /// Accept an incoming connection by its socket address.
+    ///
+    /// If `validated` is false, this is just the socket address in the UDP packet,
+    /// which might be spoofed. If `validated` is true, the remote has responded
+    /// to a retry and we know that the socket address is correct.
+    fn accept_addr(&self, _addr: SocketAddr, _validated: bool) -> AcceptAddrOutcome {
+        AcceptAddrOutcome::Accept
+    }
+
+    /// Accept an incoming connection by its endpoint ID.
+    fn accept_endpoint_id(&self, _endpoint_id: EndpointId) -> AcceptOutcome {
+        AcceptOutcome::Accept
+    }
+
+    /// Accept an incoming connection by its ALPN. This can be used to implement
+    /// protocol level access control without having to wrap the protocol handler.
+    ///
+    /// This is called after the connection is fully established, so the filter
+    /// can provide a close error code and reason.
+    fn accept_alpn(&self, _endpoint_id: EndpointId, _alpn: &[u8]) -> AcceptAlpnOutcome {
+        AcceptAlpnOutcome::Accept
     }
 }
 
@@ -390,7 +481,14 @@ impl RouterBuilder {
         Self {
             endpoint,
             protocols: ProtocolMap::default(),
+            connection_filter: None,
         }
+    }
+
+    /// Sets a [`ConnectionFilter`] for the router.
+    pub fn connection_filter(mut self, filter: Arc<dyn ConnectionFilter>) -> Self {
+        self.connection_filter = Some(filter);
+        self
     }
 
     /// Configures the router to accept the [`ProtocolHandler`] when receiving a connection
@@ -426,6 +524,7 @@ impl RouterBuilder {
             .collect::<Vec<_>>();
 
         let protocols = Arc::new(self.protocols);
+        let connection_filter = self.connection_filter;
         self.endpoint.set_alpns(alpns);
 
         let mut join_set = JoinSet::new();
@@ -477,11 +576,57 @@ impl RouterBuilder {
                             break; // Endpoint is closed.
                         };
 
+                        let addr = incoming.remote_addr();
+                        if let Some(filter) = &connection_filter {
+                            match &addr {
+                                // Addr filter: direct connections only.
+                                IncomingAddr::Ip(socket_addr) => {
+                                    let validated = incoming.remote_addr_validated();
+                                    match filter.accept_addr(*socket_addr, validated) {
+                                        AcceptAddrOutcome::Accept => {}
+                                        AcceptAddrOutcome::Retry => {
+                                            if validated {
+                                                incoming.refuse();
+                                            } else if let Err(err) = incoming.retry() {
+                                                err.into_incoming().refuse();
+                                            }
+                                            continue;
+                                        }
+                                        AcceptAddrOutcome::Reject => {
+                                            incoming.refuse();
+                                            continue;
+                                        }
+                                        AcceptAddrOutcome::Ignore => {
+                                            incoming.ignore();
+                                            continue;
+                                        }
+                                    }
+                                }
+                                // Endpoint ID filter: relay connections only.
+                                // We have the endpoint ID from the relay frame,
+                                // before the TLS handshake.
+                                IncomingAddr::Relay { endpoint_id, .. } => {
+                                    match filter.accept_endpoint_id(*endpoint_id) {
+                                        AcceptOutcome::Accept => {}
+                                        AcceptOutcome::Reject => {
+                                            incoming.refuse();
+                                            continue;
+                                        }
+                                        AcceptOutcome::Ignore => {
+                                            incoming.ignore();
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         let protocols = protocols.clone();
+                        let filter = connection_filter.clone();
                         let token = handler_cancel_token.child_token();
                         let span = info_span!("router.accept", me=%endpoint.id().fmt_short(), remote=Empty, alpn=Empty);
                         join_set.spawn(async move {
-                            token.run_until_cancelled(handle_connection(incoming, protocols)).await
+                            token.run_until_cancelled(handle_connection(incoming, protocols, filter)).await
                         }.instrument(span));
                     },
                 }
@@ -515,7 +660,11 @@ impl RouterBuilder {
     }
 }
 
-async fn handle_connection(incoming: crate::endpoint::Incoming, protocols: Arc<ProtocolMap>) {
+async fn handle_connection(
+    incoming: crate::endpoint::Incoming,
+    protocols: Arc<ProtocolMap>,
+    filter: Option<Arc<dyn ConnectionFilter>>,
+) {
     let mut accepting = match incoming.accept() {
         Ok(conn) => conn,
         Err(err) => {
@@ -531,6 +680,7 @@ async fn handle_connection(incoming: crate::endpoint::Incoming, protocols: Arc<P
         }
     };
     tracing::Span::current().record("alpn", String::from_utf8_lossy(&alpn).to_string());
+
     let Some(handler) = protocols.get(&alpn) else {
         warn!("Ignoring connection: unsupported ALPN protocol");
         return;
@@ -541,6 +691,26 @@ async fn handle_connection(incoming: crate::endpoint::Incoming, protocols: Arc<P
                 "remote",
                 tracing::field::display(connection.remote_id().fmt_short()),
             );
+
+            // ALPN filter: runs after the connection is established for both
+            // relay and direct connections.
+            if let Some(filter) = &filter {
+                match filter.accept_alpn(connection.remote_id(), &alpn) {
+                    AcceptAlpnOutcome::Accept => {}
+                    AcceptAlpnOutcome::Close {
+                        error_code,
+                        reason,
+                    } => {
+                        trace!(
+                            "Connection rejected by ALPN filter: endpoint {}",
+                            connection.remote_id().fmt_short()
+                        );
+                        connection.close(error_code, &reason);
+                        return;
+                    }
+                }
+            }
+
             if let Err(err) = handler.accept(connection).await {
                 warn!("Handling incoming connection ended with error: {err}");
             }
@@ -718,6 +888,72 @@ mod tests {
                 ..
             }
         ));
+
+        r1.shutdown().await.anyerr()?;
+        e2.close().await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_connection_filter_reject_addr() -> Result {
+        #[derive(Debug)]
+        struct DenyAll;
+        impl ConnectionFilter for DenyAll {
+            fn accept_addr(&self, _addr: SocketAddr, _validated: bool) -> AcceptAddrOutcome {
+                AcceptAddrOutcome::Retry
+            }
+        }
+
+        let e1 = Endpoint::empty_builder(RelayMode::Disabled).bind().await?;
+        let r1 = Router::builder(e1.clone())
+            .connection_filter(Arc::new(DenyAll))
+            .accept(ECHO_ALPN, Echo)
+            .spawn();
+
+        let addr1 = r1.endpoint().addr();
+        let e2 = Endpoint::empty_builder(RelayMode::Disabled).bind().await?;
+
+        // The connection should fail because the filter rejects all addresses.
+        // The server sends a retry first (unvalidated), then refuses (validated).
+        let conn_err = e2.connect(addr1, ECHO_ALPN).await;
+        assert!(conn_err.is_err(), "expected connection to be refused");
+
+        r1.shutdown().await.anyerr()?;
+        e2.close().await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_connection_filter_reject_endpoint() -> Result {
+        let e1 = Endpoint::empty_builder(RelayMode::Disabled).bind().await?;
+        let e2 = Endpoint::empty_builder(RelayMode::Disabled).bind().await?;
+        let e2_id = e2.id();
+
+        #[derive(Debug)]
+        struct DenyEndpoint(EndpointId);
+        impl ConnectionFilter for DenyEndpoint {
+            fn accept_alpn(&self, endpoint_id: EndpointId, _alpn: &[u8]) -> AcceptAlpnOutcome {
+                if endpoint_id != self.0 {
+                    AcceptAlpnOutcome::Accept
+                } else {
+                    AcceptAlpnOutcome::close(0u32, b"not allowed")
+                }
+            }
+        }
+
+        let r1 = Router::builder(e1.clone())
+            .connection_filter(Arc::new(DenyEndpoint(e2_id)))
+            .accept(ECHO_ALPN, Echo)
+            .spawn();
+
+        let addr1 = r1.endpoint().addr();
+
+        let conn = e2.connect(addr1, ECHO_ALPN).await?;
+        let (_send, mut recv) = conn.open_bi().await.anyerr()?;
+        let response = recv.read_to_end(1000).await.unwrap_err();
+        assert!(format!("{response:#?}").contains("not allowed"));
 
         r1.shutdown().await.anyerr()?;
         e2.close().await;
