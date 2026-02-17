@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use clap::{Parser, Subcommand, ValueEnum};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::Connection,
@@ -26,7 +27,6 @@ use iroh::{
         ProtocolHandler, Router,
     },
 };
-use clap::{Parser, Subcommand, ValueEnum};
 use n0_error::{Result, StdResultExt};
 use tokio::sync::Notify;
 
@@ -134,7 +134,10 @@ impl ConnectionFilter for CountingFilter {
             .unwrap_or(AcceptAddrOutcome::Accept);
         // Count terminal rejections at the addr stage (they won't reach accept_alpn).
         // Retry is not terminal — the connection will come back validated.
-        if matches!(outcome, AcceptAddrOutcome::Reject | AcceptAddrOutcome::Ignore) {
+        if matches!(
+            outcome,
+            AcceptAddrOutcome::Reject | AcceptAddrOutcome::Ignore
+        ) {
             self.tick();
         }
         outcome
@@ -244,7 +247,6 @@ enum Command {
         n: usize,
         /// Which filter to apply.
         #[clap(long, value_enum, default_value_t = FilterKind::None)]
-
         filter: FilterKind,
         /// Relay URL to use (enables relay transport on the server).
         #[clap(long)]
@@ -364,12 +366,9 @@ async fn run_bench(client: &Endpoint, addr: &EndpointAddr, n: usize, k: usize) -
             let Ok(Ok(conn)) = result else {
                 return ConnOutcome::Rejected;
             };
-            let closed = tokio::time::timeout(
-                std::time::Duration::from_millis(200),
-                conn.closed(),
-            )
-            .await
-            .is_ok();
+            let closed = tokio::time::timeout(std::time::Duration::from_millis(200), conn.closed())
+                .await
+                .is_ok();
             conn.close(0u32.into(), b"done");
             if closed {
                 ConnOutcome::Closed

@@ -697,10 +697,7 @@ async fn handle_connection(
             if let Some(filter) = &filter {
                 match filter.accept_alpn(connection.remote_id(), &alpn) {
                     AcceptAlpnOutcome::Accept => {}
-                    AcceptAlpnOutcome::Close {
-                        error_code,
-                        reason,
-                    } => {
+                    AcceptAlpnOutcome::Close { error_code, reason } => {
                         trace!(
                             "Connection rejected by ALPN filter: endpoint {}",
                             connection.remote_id().fmt_short()
