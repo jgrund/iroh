@@ -83,9 +83,7 @@ impl From<transports::Addr> for IncomingAddr {
     fn from(addr: transports::Addr) -> Self {
         match addr {
             transports::Addr::Ip(addr) => Self::Ip(addr),
-            transports::Addr::Relay(url, endpoint_id) => {
-                Self::Relay { url, endpoint_id }
-            }
+            transports::Addr::Relay(url, endpoint_id) => Self::Relay { url, endpoint_id },
         }
     }
 }
