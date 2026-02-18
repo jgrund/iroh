@@ -159,6 +159,7 @@ impl From<quic::ClosedStream> for AcceptError {
 /// We can either accept the connection, use retry to make sure the socket
 /// addr is not spoofed, reject it, or ignore the connection entirely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AcceptAddrOutcome {
     /// Accept the connection. Later filters will still run.
     Accept,
@@ -180,6 +181,7 @@ pub enum AcceptAddrOutcome {
 /// Unlike [`AcceptAddrOutcome`], this does not have a `Retry` variant since
 /// address validation is not applicable at this stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AcceptOutcome {
     /// Accept the connection. Later filters will still run.
     Accept,
@@ -194,10 +196,15 @@ pub enum AcceptOutcome {
 /// At this stage, the connection is fully established, so the filter can
 /// provide a close error code and reason that will be sent to the remote peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AcceptAlpnOutcome {
     /// Accept the connection.
     Accept,
     /// Close the connection with the given error code and reason.
+    ///
+    /// Note: at this stage the QUIC connection is fully established, so there is
+    /// no way to silently ignore it — dropping the connection also sends a
+    /// CONNECTION_CLOSE frame.
     Close {
         /// The error code to send to the remote peer.
         error_code: VarInt,
