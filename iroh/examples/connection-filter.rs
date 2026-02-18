@@ -487,9 +487,10 @@ async fn bench_with_subprocess(
                 server_elapsed = Some(Duration::from_micros(us));
             }
         } else if let Some(us_str) = trimmed.strip_prefix("CPU_US=")
-            && let Ok(us) = us_str.parse::<u64>() {
-                server_cpu = Some(Duration::from_micros(us));
-            }
+            && let Ok(us) = us_str.parse::<u64>()
+        {
+            server_cpu = Some(Duration::from_micros(us));
+        }
     }
     result.server_elapsed = server_elapsed;
     result.server_cpu = server_cpu;
