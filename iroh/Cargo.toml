@@ -206,3 +206,7 @@ required-features = []
 [[example]]
 name = "0rtt"
 required-features = []
+
+[[example]]
+name = "connection-filter"
+required-features = ["test-utils"]
